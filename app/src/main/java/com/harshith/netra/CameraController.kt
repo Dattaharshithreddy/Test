@@ -324,6 +324,7 @@ class CameraController(
             b.timeout?.let { handler?.removeCallbacks(it) }
             b.rawImage?.close()
             Native.release(b.handle)
+            cb.onShotFailed("Capture cancelled")
         }
         burst = null
         try {
@@ -530,7 +531,7 @@ class CameraController(
             when (spec.mode) {
                 Mode.NIGHT -> {
                     // longest exposure a steady hand can hold, lowest ISO that still exposes fully
-                    e = (total / 400.0).coerceIn(pExp.toDouble(), 125_000_000.0)
+                    e = max(pExp.toDouble(), min(total / 400.0, 125_000_000.0))
                     s = total / e
                     frames = 12
                 }

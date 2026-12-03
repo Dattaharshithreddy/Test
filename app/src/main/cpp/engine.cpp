@@ -346,6 +346,13 @@ void Engine::process(const Params& p) {
     for (int i = 0; i < N; i++)
         if (i != refIdx) alignFrame(ref, frames_[i], fields[i]);
 
+    // The alternate frames only need their full-resolution plane from here on.
+    for (int i = 0; i < N; i++)
+        if (i != refIdx) {
+            frames_[i].pyr.resize(1);
+            frames_[i].pyr.shrink_to_fit();
+        }
+
     // Noise model: sigma as a function of luma, from the residuals of well-matched flat cells.
     float sigmaLut[256];
     {
@@ -442,11 +449,14 @@ void Engine::process(const Params& p) {
 
         for (int i = 0; i < N; i++) {
             if (i == refIdx) continue;
-            const Frame& fr = frames_[i];
-            const Field& fld = fields[i];
-            warpPlane(fr.pyr[0].d.data(), w_, h_, fld, CELL, 1, al.d.data());
-            warpPlane(fr.u.data(), cw_, ch_, fld, CELL / 2, 2, alU.data());
-            warpPlane(fr.v.data(), cw_, ch_, fld, CELL / 2, 2, alV.data());
+            {
+                Frame& fr = frames_[i];
+                const Field& fld = fields[i];
+                warpPlane(fr.pyr[0].d.data(), w_, h_, fld, CELL, 1, al.d.data());
+                warpPlane(fr.u.data(), cw_, ch_, fld, CELL / 2, 2, alU.data());
+                warpPlane(fr.v.data(), cw_, ch_, fld, CELL / 2, 2, alV.data());
+                fr = Frame();  // release this frame's memory as soon as it is warped
+            }
 
             // Coarse consistency (catches low-contrast motion).
             Img8 c = al;
