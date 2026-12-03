@@ -1,0 +1,50 @@
+name: Build Netra Camera APK
+
+on:
+  push:
+    branches: [netra-camera]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Test the image engine
+        run: |
+          g++ -O2 -std=c++17 -pthread -o /tmp/engine_smoke tools/smoke_test.cpp app/src/main/cpp/engine.cpp
+          /tmp/engine_smoke
+
+      - name: Build release APK
+        run: gradle --no-daemon :app:assembleRelease
+
+      - name: Collect APK
+        run: cp app/build/outputs/apk/release/app-release.apk Netra-Camera.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Netra-Camera
+          path: Netra-Camera.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "netra-v${{ github.run_number }}" Netra-Camera.apk \
+            --target "${{ github.sha }}" \
+            --title "Netra Camera build ${{ github.run_number }}" \
+            --notes "Install Netra-Camera.apk on the phone. Photos are saved to DCIM/Netra." \
+            --latest
