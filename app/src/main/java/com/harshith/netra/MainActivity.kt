@@ -61,6 +61,7 @@ class MainActivity : Activity(), CameraController.Callback {
     private var busy = false
     private var deviceOrientation = 0
     private var lastUri: Uri? = null
+    private var lastInfo = ""
     private var askedPermission = false
     private var wantedLens: Lens? = null
     private var chipZoom = 1f
@@ -134,6 +135,10 @@ class MainActivity : Activity(), CameraController.Callback {
             setOnClickListener { flip() }
         }
         thumb.setOnClickListener { openLast() }
+        thumb.setOnLongClickListener {
+            if (lastInfo.isNotEmpty()) showShotInfo()
+            true
+        }
         btnRaw.setOnClickListener { toggleRaw() }
         overlay.grid = prefs.getBoolean("grid", false)
         btnGrid.isSelected = overlay.grid
@@ -234,6 +239,7 @@ class MainActivity : Activity(), CameraController.Callback {
                 shutter.alpha = 1f
                 setStatus(null)
                 if (out.message.isNotEmpty()) toast(out.message)
+                if (out.info.isNotEmpty()) lastInfo = out.info
                 if (out.uri != null) {
                     lastUri = out.uri
                     loadThumb(out.uri)
@@ -306,6 +312,19 @@ class MainActivity : Activity(), CameraController.Callback {
         } catch (e: Exception) {
             toast("No gallery app found")
         }
+    }
+
+    // Technical details of the last shot, for tuning and bug reports.
+    private fun showShotInfo() {
+        AlertDialog.Builder(this)
+            .setTitle("Last photo")
+            .setMessage(lastInfo)
+            .setPositiveButton("Copy") { _, _ ->
+                (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                    .setPrimaryClip(ClipData.newPlainText("Netra shot", lastInfo))
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun loadThumb(uri: Uri) {

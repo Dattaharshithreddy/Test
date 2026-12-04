@@ -33,7 +33,7 @@ class Processor(private val ctx: Context) {
     /** All values 0..100, 50 = default look. */
     class Settings(val sharp: Int, val nr: Int, val color: Int, val hdr: Int, val blur: Int)
 
-    class Outcome(val uri: Uri?, val message: String, val ms: Long)
+    class Outcome(val uri: Uri?, val message: String, val ms: Long, val info: String = "")
 
     private val exec = Executors.newSingleThreadExecutor()
 
@@ -63,14 +63,15 @@ class Processor(private val ctx: Context) {
         val sh = 0.6f * st.hdr / 100f
         // gain, autoBright, shadows, contrast, saturation, sharpen, lumaNR, chromaPasses
         val params = when (job.spec.mode) {
-            Mode.PHOTO -> floatArrayOf(job.exposureGain, 0f, sh, 0.10f, sat, sharp, nr, 1f)
-            Mode.PORTRAIT -> floatArrayOf(job.exposureGain, 0f, sh * 0.8f, 0.08f, sat, sharp * 0.85f, nr, 1f)
+            Mode.PHOTO -> floatArrayOf(job.exposureGain, 0f, sh, 0.10f, sat, sharp, nr, 2f)
+            Mode.PORTRAIT -> floatArrayOf(job.exposureGain, 0f, sh * 0.8f, 0.08f, sat, sharp * 0.85f, nr, 2f)
             Mode.NIGHT -> floatArrayOf(job.exposureGain, 1f, maxOf(sh, 0.3f) + 0.2f, 0.08f, sat, sharp * 0.7f, minOf(1f, nr + 0.25f), 2f)
-            Mode.PRO -> floatArrayOf(1f, 0f, sh * 0.5f, 0.08f, sat, sharp, nr, 1f)
+            Mode.PRO -> floatArrayOf(1f, 0f, sh * 0.5f, 0.08f, sat, sharp, nr, 2f)
         }
         stage(if (job.frames > 1) "Merging ${job.frames} frames" else "Processing")
         if (!Native.process(job.handle, params)) return Outcome(null, "Processing failed (not enough memory)", 0)
-        val info = Native.info(job.handle)
+        val info = "${job.spec.mode} ISO ${job.iso} 1/${(1e9 / job.expNs).toInt()}s, " + Native.info(job.handle) +
+                ", tune ${st.sharp}/${st.nr}/${st.color}/${st.hdr}"
         Log.i(TAG, info)
 
         var note = ""
@@ -106,7 +107,7 @@ class Processor(private val ctx: Context) {
                     YuvImage(nv21, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 96, it)
                 }
             }
-            writeExif(uri, job)
+            writeExif(uri, job, info)
         } catch (e: Throwable) {
             resolver.delete(uri, null, null)
             throw e
@@ -141,7 +142,7 @@ class Processor(private val ctx: Context) {
         }
         val ms = SystemClock.elapsedRealtime() - t0
         Log.i(TAG, "done in $ms ms")
-        return Outcome(uri, note, ms)
+        return Outcome(uri, note, ms, "$info, ${ms / 1000.0}s")
     }
 
     private fun portrait(job: BurstJob, st: Settings): String {
@@ -209,7 +210,7 @@ class Processor(private val ctx: Context) {
         else -> ExifInterface.ORIENTATION_NORMAL
     }
 
-    private fun writeExif(uri: Uri, job: BurstJob) {
+    private fun writeExif(uri: Uri, job: BurstJob, info: String) {
         try {
             ctx.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val ex = ExifInterface(pfd.fileDescriptor)
@@ -217,6 +218,7 @@ class Processor(private val ctx: Context) {
                 ex.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
                 ex.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
                 ex.setAttribute(ExifInterface.TAG_SOFTWARE, "Netra Camera")
+                ex.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, info)
                 val now = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
                 ex.setAttribute(ExifInterface.TAG_DATETIME, now)
                 ex.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, now)

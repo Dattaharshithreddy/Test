@@ -537,16 +537,19 @@ class CameraController(
                 }
                 Mode.PRO -> frames = 4
                 else -> {
-                    // under-expose to protect highlights; the engine lifts it back after merging
-                    val under = 1.5
-                    e /= under
+                    // In good light, under-expose to protect highlights (the engine lifts it back).
+                    // In dim light that would only add grain, so expose fully and take more frames.
+                    val dim = s >= 500.0
+                    if (!dim) e /= 1.5
                     // prefer a faster shutter indoors, the merge pays for the extra ISO
-                    if (e > 20_000_000.0 && s < 800.0) {
-                        val f = min(2.0, min(e / 20_000_000.0, 800.0 / s))
-                        e /= f
-                        s *= f
+                    if (!dim && e > 20_000_000.0) {
+                        val f = min(1.6, min(e / 20_000_000.0, 500.0 / s))
+                        if (f > 1.0) {
+                            e /= f
+                            s *= f
+                        }
                     }
-                    frames = if (spec.mode == Mode.PORTRAIT) 5 else if (s <= 100.0) 4 else 6
+                    frames = if (dim) 8 else if (s <= 100.0) 4 else 6
                 }
             }
             e = e.coerceIn(expRange.lower.toDouble(), expRange.upper.toDouble())

@@ -380,6 +380,24 @@ void Engine::process(const Params& p) {
                     bins[std::min(BINS - 1, means[k] * BINS / 256)].push_back(f.mad[k]);
             }
         }
+        if (N == 1) {
+            // No second frame to compare with: use the spread inside the flattest 8x8 blocks.
+            for (int by = 0; by + 8 <= h_; by += 8)
+                for (int bx = 0; bx + 8 <= w_; bx += 8) {
+                    uint32_t sm = 0, sq = 0;
+                    for (int y = by; y < by + 8; y++) {
+                        const uint8_t* r = refY + (size_t)y * w_ + bx;
+                        for (int x = 0; x < 8; x++) {
+                            sm += r[x];
+                            sq += (uint32_t)r[x] * r[x];
+                        }
+                    }
+                    float mean = sm / 64.0f;
+                    float var = sq / 64.0f - mean * mean;
+                    // stored as an equivalent mean-abs-difference so the code below is shared
+                    bins[std::min(BINS - 1, (int)mean * BINS / 256)].push_back(std::sqrt(std::max(0.0f, var)) * 1.128f * 1.15f);
+                }
+        }
         float sig[BINS];
         bool ok[BINS];
         bool any = false;
@@ -422,8 +440,8 @@ void Engine::process(const Params& p) {
     }
     double usedFrames = 1.0;
     if (N > 1) {
-        const float T0 = 1.4f, T1 = 2.8f;       // fine-scale thresholds (in sigmas)
-        const float C0 = 0.6f, C1 = 1.2f;       // coarse-scale thresholds
+        const float T0 = 1.9f, T1 = 3.8f;       // fine-scale thresholds (in sigmas)
+        const float C0 = 0.7f, C1 = 1.4f;       // coarse-scale thresholds
         float t1s[256], inv[256], c1s[256], cinv[256];
         for (int v = 0; v < 256; v++) {
             t1s[v] = T1 * sigmaLut[v];
@@ -533,38 +551,61 @@ void Engine::process(const Params& p) {
     sumU = std::vector<float>();
     sumV = std::vector<float>();
 
-    // ---- spatial luma denoise, stronger where fewer frames were merged
+    // ---- spatial luma denoise, stronger where fewer frames were merged.
+    // Two passes (fine, then a wider one for clumpy grain); a little of the original
+    // texture is blended back so the result does not look plastic.
     std::vector<float> Yn(npx);
-    {
-        float k = 2.4f * p.lumaNR;
-        prows(h_, [&](int a, int b) {
-            for (int y = a; y < b; y++) {
-                for (int x = 0; x < w_; x++) {
-                    size_t i = (size_t)y * w_ + x;
-                    float c = Ym[i];
-                    float sres = sigmaLut[clampi((int)c, 0, 255)] / std::sqrt(wsum[i]);
-                    float hh = k * sres;
-                    if (hh < 0.35f || y < 2 || y >= h_ - 2 || x < 2 || x >= w_ - 2) {
-                        Yn[i] = c;
-                        continue;
-                    }
-                    float ih2 = 1.0f / (hh * hh);
-                    float acc = 0, wacc = 0;
-                    for (int dy = -2; dy <= 2; dy++) {
-                        const float* row = &Ym[i + (ptrdiff_t)dy * w_];
-                        for (int dx = -2; dx <= 2; dx++) {
-                            float d = row[dx] - c;
-                            float wv = 1.0f - d * d * ih2;
-                            if (wv > 0) {
-                                acc += wv * row[dx];
-                                wacc += wv;
+    if (p.lumaNR > 0.01f) {
+        float k = 4.0f * p.lumaNR;
+        std::vector<float> Ya(npx);
+        for (int pass = 0; pass < 2; pass++) {
+            const std::vector<float>& src = pass == 0 ? Ym : Ya;
+            std::vector<float>& dst = pass == 0 ? Ya : Yn;
+            const int st = pass == 0 ? 1 : 2;
+            const float kk = pass == 0 ? k : 0.6f * k;
+            const int m = 2 * st + 1;
+            prows(h_, [&](int a0, int b0) {
+                for (int y = a0; y < b0; y++) {
+                    for (int x = 0; x < w_; x++) {
+                        size_t i = (size_t)y * w_ + x;
+                        float c = src[i];
+                        float sres = sigmaLut[clampi((int)Ym[i], 0, 255)] / std::sqrt(wsum[i]);
+                        float hh = kk * sres;
+                        if (hh < 0.35f || y < m || y >= h_ - m || x < m || x >= w_ - m) {
+                            dst[i] = c;
+                            continue;
+                        }
+                        // compare neighbours against a small local mean, not the noisy centre pixel
+                        float cm = (src[i - w_ - 1] + src[i - w_] + src[i - w_ + 1] + src[i - 1] + 2.0f * c +
+                                    src[i + 1] + src[i + w_ - 1] + src[i + w_] + src[i + w_ + 1]) * 0.1f;
+                        // ...but never move the reference far from the pixel, so thin detail survives
+                        float lim = 0.6f * hh, off = cm - c;
+                        cm = c + (off > lim ? lim : (off < -lim ? -lim : off));
+                        float ih2 = 1.0f / (hh * hh);
+                        float acc = 0, wacc = 0;
+                        for (int dy = -2; dy <= 2; dy++) {
+                            const float* row = &src[i + (ptrdiff_t)dy * st * w_];
+                            for (int dx = -2; dx <= 2; dx++) {
+                                float v = row[dx * st];
+                                float d = v - cm;
+                                float wv = 1.0f - d * d * ih2;
+                                if (wv > 0) {
+                                    wv *= wv;
+                                    acc += wv * v;
+                                    wacc += wv;
+                                }
                             }
                         }
+                        dst[i] = wacc > 1e-3f ? acc / wacc : c;
                     }
-                    Yn[i] = acc / wacc;
                 }
-            }
+            });
+        }
+        prows(h_, [&](int a0, int b0) {
+            for (size_t i = (size_t)a0 * w_; i < (size_t)b0 * w_; i++) Yn[i] += 0.10f * (Ym[i] - Yn[i]);
         });
+    } else {
+        Yn = Ym;
     }
 
     // ---- chroma denoise (joint bilateral guided by half-res luma)
@@ -725,13 +766,13 @@ void Engine::process(const Params& p) {
                     size_t i = (size_t)y * w_ + x;
                     float c = Yt[i];
                     float d = c - bl[i];
-                    float thr = 0.4f + 0.6f * sigmaLut[clampi((int)c, 0, 255)] / std::sqrt(wsum[i]);
+                    float thr = 0.6f + 1.3f * sigmaLut[clampi((int)c, 0, 255)] / std::sqrt(wsum[i]);
                     float ad = std::fabs(d) - thr;
                     if (ad <= 0) {
                         Yo[i] = c;
                         continue;
                     }
-                    float v = c + p.sharpen * (d > 0 ? ad : -ad) * 1.6f;
+                    float v = c + p.sharpen * (d > 0 ? ad : -ad) * 1.4f;
                     // clamp overshoot to the local range
                     float mn = c, mx = c;
                     int y0 = std::max(0, y - 1), y1 = std::min(h_ - 1, y + 1);
