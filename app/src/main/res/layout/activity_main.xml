@@ -41,6 +41,12 @@
             android:text="GRID" />
 
         <TextView
+            android:id="@+id/btnRes"
+            style="@style/Chip"
+            android:layout_marginStart="8dp"
+            android:text="12MP" />
+
+        <TextView
             android:id="@+id/info"
             android:layout_width="0dp"
             android:layout_height="wrap_content"

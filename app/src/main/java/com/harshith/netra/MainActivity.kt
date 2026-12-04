@@ -46,6 +46,7 @@ class MainActivity : Activity(), CameraController.Callback {
     private lateinit var thumb: ImageView
     private lateinit var btnRaw: TextView
     private lateinit var btnGrid: TextView
+    private lateinit var btnRes: TextView
     private lateinit var zoomRow: LinearLayout
     private lateinit var modeRow: LinearLayout
     private lateinit var proPanel: LinearLayout
@@ -102,6 +103,7 @@ class MainActivity : Activity(), CameraController.Callback {
         thumb = findViewById(R.id.thumb)
         btnRaw = findViewById(R.id.btnRaw)
         btnGrid = findViewById(R.id.btnGrid)
+        btnRes = findViewById(R.id.btnRes)
         zoomRow = findViewById(R.id.zoomRow)
         modeRow = findViewById(R.id.modeRow)
         proPanel = findViewById(R.id.proPanel)
@@ -140,6 +142,7 @@ class MainActivity : Activity(), CameraController.Callback {
             true
         }
         btnRaw.setOnClickListener { toggleRaw() }
+        btnRes.setOnClickListener { toggleRes() }
         overlay.grid = prefs.getBoolean("grid", false)
         btnGrid.isSelected = overlay.grid
         btnGrid.setOnClickListener {
@@ -215,6 +218,7 @@ class MainActivity : Activity(), CameraController.Callback {
         btnRaw.alpha = if (cam.rawSupported) 1f else 0.35f
         btnRaw.isSelected = cam.rawEnabled
         styleChip(btnRaw)
+        syncRes()
     }
 
     override fun onPreviewInfo(iso: Int, expNs: Long) = runOnUiThread {
@@ -233,18 +237,25 @@ class MainActivity : Activity(), CameraController.Callback {
             prefs.getInt("sharp", 50), prefs.getInt("nr", 50), prefs.getInt("color", 50),
             prefs.getInt("hdr", 50), prefs.getInt("blur", 60)
         )
-        processor.submit(job, st, { s -> runOnUiThread { if (busy) setStatus(s) } }) { out ->
-            runOnUiThread {
-                busy = false
-                shutter.alpha = 1f
-                setStatus(null)
-                if (out.message.isNotEmpty()) toast(out.message)
-                if (out.info.isNotEmpty()) lastInfo = out.info
-                if (out.uri != null) {
-                    lastUri = out.uri
-                    loadThumb(out.uri)
-                }
-            }
+        processor.submit(job, st, { s -> runOnUiThread { if (busy) setStatus(s) } }) { out -> shotDone(out) }
+    }
+
+    override fun onHiResCaptured(jpeg: ByteArray, spec: ShotSpec, iso: Int, expNs: Long) {
+        runOnUiThread { setStatus("Saving") }
+        val sz = cam.hiResSize
+        val info = "FULL ${sz?.width}x${sz?.height} ISO $iso ${fmtExp(expNs)}, single frame, phone processing"
+        processor.saveJpeg(jpeg, info) { out -> shotDone(out) }
+    }
+
+    private fun shotDone(out: Processor.Outcome) = runOnUiThread {
+        busy = false
+        shutter.alpha = 1f
+        setStatus(null)
+        if (out.message.isNotEmpty()) toast(out.message)
+        if (out.info.isNotEmpty()) lastInfo = out.info
+        if (out.uri != null) {
+            lastUri = out.uri
+            loadThumb(out.uri)
         }
     }
 
@@ -298,11 +309,51 @@ class MainActivity : Activity(), CameraController.Callback {
             toast("RAW is not available with this lens")
             return
         }
+        if (cam.hiResEnabled) {
+            toast("RAW works in the stacked mode, switch the resolution back first")
+            return
+        }
         cam.rawEnabled = !cam.rawEnabled
         btnRaw.isSelected = cam.rawEnabled
         styleChip(btnRaw)
         cam.reconfigure()
         if (cam.rawEnabled) toast("A RAW (DNG) file will be saved with each photo")
+    }
+
+    private fun megapixels(z: Size?): String =
+        if (z == null) "" else "${((z.width.toLong() * z.height) / 1_000_000.0).roundToInt()}MP"
+
+    private fun syncRes() {
+        val on = cam.hiResEnabled && cam.hiResSupported
+        btnRes.text = megapixels(if (on) cam.hiResSize else cam.yuvSize)
+        btnRes.alpha = if (cam.hiResSupported) 1f else 0.35f
+        btnRes.isSelected = on
+        styleChip(btnRes)
+    }
+
+    private fun toggleRes() {
+        if (busy) return
+        if (!cam.hiResSupported) {
+            toast("This lens only offers ${megapixels(cam.yuvSize)} to apps other than Samsung's camera")
+            return
+        }
+        if (!cam.hiResEnabled && (mode == Mode.PORTRAIT || mode == Mode.NIGHT)) {
+            toast("Full resolution works in PHOTO and PRO")
+            return
+        }
+        cam.hiResEnabled = !cam.hiResEnabled
+        if (cam.hiResEnabled) {
+            if (cam.rawEnabled) {
+                cam.rawEnabled = false
+                btnRaw.isSelected = false
+                styleChip(btnRaw)
+            }
+            chipZoom = 1f
+            cam.zoom = 1f
+            toast("${megapixels(cam.hiResSize)}: one frame, best in bright light. Switch back for stacking.")
+        }
+        syncRes()
+        cam.reconfigure()
     }
 
     private fun openLast() {
@@ -414,6 +465,12 @@ class MainActivity : Activity(), CameraController.Callback {
         proPanel.visibility = if (m == Mode.PRO) View.VISIBLE else View.GONE
         portraitPanel.visibility = if (m == Mode.PORTRAIT) View.VISIBLE else View.GONE
         if (leavingPro) resetManual()
+        if ((m == Mode.PORTRAIT || m == Mode.NIGHT) && cam.hiResEnabled) {
+            cam.hiResEnabled = false
+            syncRes()
+            cam.reconfigure()
+            toast("${m.name} uses the stacked ${megapixels(cam.yuvSize)} mode")
+        }
     }
 
     private fun resetManual() {

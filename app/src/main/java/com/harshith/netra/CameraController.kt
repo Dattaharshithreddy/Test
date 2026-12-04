@@ -20,6 +20,7 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -67,6 +68,7 @@ class CameraController(
         fun onShotProgress(got: Int, total: Int)
         fun onShotCaptured(job: BurstJob)
         fun onShotFailed(msg: String)
+        fun onHiResCaptured(jpeg: ByteArray, spec: ShotSpec, iso: Int, expNs: Long)
     }
 
     private val manager = activity.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -90,6 +92,15 @@ class CameraController(
         private set
     private var rawSize: Size? = null
     private var rawActive = false
+
+    // Full-resolution (50MP-class) single-shot mode, when the phone offers it to other apps.
+    private var jpegReader: ImageReader? = null
+    var hiResSize: Size? = null
+        private set
+    private var hiResPixelMode = false
+    private var hiResActive = false
+    @Volatile var hiResEnabled = false
+    val hiResSupported: Boolean get() = hiResSize != null
     private var triedSmallYuv = false
 
     @Volatile var rawEnabled = false
@@ -117,6 +128,8 @@ class CameraController(
         var afDeadline = 0L
         var afTriggered = false
         var fired = false
+        var hiRes = false
+        var jpeg: ByteArray? = null
         var done = false
         var timeout: Runnable? = null
     }
@@ -239,38 +252,82 @@ class CameraController(
         val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
         rawSize = if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW))
             map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width * it.height } else null
+
+        // Largest JPEG clearly above the normal (binned) size: either listed directly,
+        // or in the sensor's maximum-resolution mode.
+        fun area(z: Size) = z.width.toLong() * z.height
+        val floor = max(20_000_000L, area(yuvSize) * 2)
+        var hi: Size? = null
+        var pm = false
+        val normal = ArrayList<Size>()
+        map.getOutputSizes(ImageFormat.JPEG)?.let { normal.addAll(it) }
+        map.getHighResolutionOutputSizes(ImageFormat.JPEG)?.let { normal.addAll(it) }
+        normal.filter { area(it) >= floor }.maxByOrNull { area(it) }?.let { hi = it }
+        if (Build.VERSION.SDK_INT >= 31) {
+            val mm = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+            if (mm != null) {
+                val list = ArrayList<Size>()
+                mm.getOutputSizes(ImageFormat.JPEG)?.let { list.addAll(it) }
+                mm.getHighResolutionOutputSizes(ImageFormat.JPEG)?.let { list.addAll(it) }
+                val best = list.filter { area(it) >= floor }.maxByOrNull { area(it) }
+                val cur = hi
+                if (best != null && (cur == null || area(best) > area(cur))) {
+                    hi = best
+                    pm = true
+                }
+            }
+        }
+        hiResSize = hi
+        hiResPixelMode = pm
     }
 
     val rawSupported: Boolean get() = rawSize != null
     val previewAspect: Float get() = yuvSize.width.toFloat() / yuvSize.height
 
-    private fun createSession(withRaw: Boolean) {
+    private fun createSession(rawWanted: Boolean) {
         val d = device ?: return
         val st = texture.surfaceTexture
         if (st == null) {
             cb.onStatus("Preview surface not ready")
             return
         }
+        val hs = hiResSize
+        val hi = hiResEnabled && hs != null
+        val withRaw = rawWanted && !hi
         try {
             session?.close()
             session = null
             yuvReader?.close()
+            yuvReader = null
             rawReader?.close()
             rawReader = null
+            jpegReader?.close()
+            jpegReader = null
             st.setDefaultBufferSize(previewSize.width, previewSize.height)
             previewSurface?.release()
             val ps = Surface(st)
             previewSurface = ps
-            val yr = ImageReader.newInstance(yuvSize.width, yuvSize.height, ImageFormat.YUV_420_888, 5)
-            yr.setOnImageAvailableListener({ onYuv(it) }, handler)
-            yuvReader = yr
-            val outs = arrayListOf(OutputConfiguration(ps), OutputConfiguration(yr.surface))
-            val rs = rawSize
-            if (withRaw && rs != null) {
-                val rr = ImageReader.newInstance(rs.width, rs.height, ImageFormat.RAW_SENSOR, 2)
-                rr.setOnImageAvailableListener({ onRaw(it) }, handler)
-                rawReader = rr
-                outs.add(OutputConfiguration(rr.surface))
+            val outs = arrayListOf(OutputConfiguration(ps))
+            if (hi && hs != null) {
+                val jr = ImageReader.newInstance(hs.width, hs.height, ImageFormat.JPEG, 2)
+                jr.setOnImageAvailableListener({ onJpeg(it) }, handler)
+                jpegReader = jr
+                val oc = OutputConfiguration(jr.surface)
+                if (hiResPixelMode && Build.VERSION.SDK_INT >= 31)
+                    oc.addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
+                outs.add(oc)
+            } else {
+                val yr = ImageReader.newInstance(yuvSize.width, yuvSize.height, ImageFormat.YUV_420_888, 5)
+                yr.setOnImageAvailableListener({ onYuv(it) }, handler)
+                yuvReader = yr
+                outs.add(OutputConfiguration(yr.surface))
+                val rs = rawSize
+                if (withRaw && rs != null) {
+                    val rr = ImageReader.newInstance(rs.width, rs.height, ImageFormat.RAW_SENSOR, 2)
+                    rr.setOnImageAvailableListener({ onRaw(it) }, handler)
+                    rawReader = rr
+                    outs.add(OutputConfiguration(rr.surface))
+                }
             }
             val h = handler!!
             val cfg = SessionConfiguration(
@@ -279,13 +336,19 @@ class CameraController(
                     override fun onConfigured(s: CameraCaptureSession) {
                         if (device == null) return
                         session = s
+                        hiResActive = hi
                         rawActive = withRaw && rawReader != null
                         startPreview()
                         cb.onOpened()
                     }
 
                     override fun onConfigureFailed(s: CameraCaptureSession) {
-                        if (withRaw) {
+                        if (hi) {
+                            hiResEnabled = false
+                            hiResSize = null
+                            cb.onStatus("This phone does not let other apps use the full-resolution mode")
+                            createSession(rawWanted)
+                        } else if (withRaw) {
                             rawEnabled = false
                             cb.onStatus("RAW is not available with this lens")
                             createSession(false)
@@ -307,7 +370,12 @@ class CameraController(
             d.createCaptureSession(cfg)
         } catch (e: Exception) {
             Log.e(TAG, "createSession", e)
-            cb.onStatus("Camera session error: ${e.message}")
+            if (hi) {
+                hiResEnabled = false
+                hiResSize = null
+                cb.onStatus("Full-resolution mode failed to start")
+                createSession(rawWanted)
+            } else cb.onStatus("Camera session error: ${e.message}")
         }
     }
 
@@ -341,6 +409,9 @@ class CameraController(
         yuvReader = null
         rawReader?.close()
         rawReader = null
+        jpegReader?.close()
+        jpegReader = null
+        hiResActive = false
         previewSurface?.release()
         previewSurface = null
         lastResult = null
@@ -505,6 +576,17 @@ class CameraController(
         }
         if (burst != null) return
         val last = lastResult
+        if (hiResActive) {
+            val hb = ActiveBurst(
+                0L, 1, spec, false,
+                manualIso ?: last?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0,
+                manualExpNs ?: last?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L, 1f, false
+            )
+            hb.hiRes = true
+            burst = hb
+            focusThenFire(hb)
+            return
+        }
         val pIso = last?.get(CaptureResult.SENSOR_SENSITIVITY)
         val pExp = last?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
         val boost = last?.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
@@ -573,6 +655,10 @@ class CameraController(
         }
         val b = ActiveBurst(handle, frames, spec, manual, iso, expNs, gain, spec.wantRaw && rawActive)
         burst = b
+        focusThenFire(b)
+    }
+
+    private fun focusThenFire(b: ActiveBurst) {
         if (hasAf && manualFocus == null && afRegion == null) {
             b.waitingAf = true
             b.afTriggered = true
@@ -583,7 +669,83 @@ class CameraController(
         }
     }
 
+    private fun fireHiRes(b: ActiveBurst) {
+        val d = device
+        val s = session
+        val jr = jpegReader
+        if (d == null || s == null || jr == null || b.done) {
+            finish(b)
+            return
+        }
+        b.fired = true
+        try {
+            val rb = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            rb.addTarget(jr.surface)
+            applyCommon(rb, false)
+            if (hiResPixelMode && Build.VERSION.SDK_INT >= 31) {
+                rb.set(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
+                // regions and zoom use a different coordinate system in this mode: keep it simple
+                rb.set(CaptureRequest.CONTROL_AF_REGIONS, null)
+                rb.set(CaptureRequest.CONTROL_AE_REGIONS, null)
+                if (chars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null)
+                    rb.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f)
+            }
+            rb.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            rb.set(CaptureRequest.JPEG_QUALITY, 97.toByte())
+            rb.set(CaptureRequest.JPEG_ORIENTATION, b.spec.jpegOrientation)
+            // one frame only, so let the phone do its best noise reduction here
+            if (has(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY))
+                rb.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+            if (has(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, CameraMetadata.EDGE_MODE_HIGH_QUALITY))
+                rb.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+            s.capture(rb.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(ss: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
+                    b.result = result
+                }
+
+                override fun onCaptureFailed(ss: CameraCaptureSession, r: CaptureRequest, failure: CaptureFailure) {
+                    b.failed++
+                    finish(b)
+                }
+            }, handler)
+            val t = Runnable { finish(b) }
+            b.timeout = t
+            handler?.postDelayed(t, b.expNs / 1_000_000L + 10_000L)
+        } catch (e: Exception) {
+            Log.e(TAG, "fireHiRes", e)
+            finish(b)
+        }
+    }
+
+    private fun onJpeg(reader: ImageReader) {
+        val img = try {
+            reader.acquireNextImage()
+        } catch (e: Exception) {
+            null
+        } ?: return
+        val b = burst
+        if (b == null || b.done || !b.hiRes) {
+            img.close()
+            return
+        }
+        try {
+            val buf = img.planes[0].buffer
+            val bytes = ByteArray(buf.remaining())
+            buf.get(bytes)
+            b.jpeg = bytes
+        } catch (e: Throwable) {
+            Log.e(TAG, "jpeg", e)
+        } finally {
+            img.close()
+        }
+        finish(b)
+    }
+
     private fun fire(b: ActiveBurst) {
+        if (b.hiRes) {
+            fireHiRes(b)
+            return
+        }
         val d = device
         val s = session
         val yr = yuvReader
@@ -705,6 +867,15 @@ class CameraController(
         b.timeout?.let { handler?.removeCallbacks(it) }
         if (burst === b) burst = null
         if (b.afTriggered) startPreview(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL) else startPreview()
+        if (b.hiRes) {
+            val j = b.jpeg
+            val r = b.result
+            if (j != null) cb.onHiResCaptured(
+                j, b.spec, r?.get(CaptureResult.SENSOR_SENSITIVITY) ?: b.iso,
+                r?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: b.expNs
+            ) else cb.onShotFailed("Full-resolution capture failed")
+            return
+        }
         val c = chars
         if (b.got == 0 || c == null) {
             b.rawImage?.close()

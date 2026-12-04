@@ -56,6 +56,46 @@ class Processor(private val ctx: Context) {
         }
     }
 
+    /** Saves a finished full-resolution JPEG that came straight from the camera. */
+    fun saveJpeg(jpeg: ByteArray, info: String, done: (Outcome) -> Unit) {
+        exec.execute {
+            val out = try {
+                val name = "NETRA_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + "_FULL"
+                val resolver = ctx.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, "$name.jpg")
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Netra")
+                    put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                if (uri == null) Outcome(null, "Could not create the photo file", 0)
+                else {
+                    resolver.openOutputStream(uri)!!.use { it.write(jpeg) }
+                    try {
+                        resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                            val ex = ExifInterface(pfd.fileDescriptor)
+                            ex.setAttribute(ExifInterface.TAG_SOFTWARE, "Netra Camera")
+                            ex.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, info)
+                            ex.saveAttributes()
+                        }
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "exif", e)
+                    }
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    Outcome(uri, "", 0, info)
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "saveJpeg", e)
+                Outcome(null, "Saving failed: ${e.javaClass.simpleName} ${e.message ?: ""}", 0)
+            }
+            done(out)
+        }
+    }
+
     private fun run(job: BurstJob, st: Settings, stage: (String) -> Unit, t0: Long): Outcome {
         val sharp = 0.7f * st.sharp / 50f
         val nr = st.nr / 100f
